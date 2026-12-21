@@ -1,0 +1,23 @@
+# Python
+backend/.venv/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+
+# SQLite & uploaded media runtime files
+backend/data/*.db
+backend/data/*.db-wal
+backend/data/*.db-shm
+backend/data/media/
+backend/data/media/*
+
+# Local assignment scratch prompt
+prompt.md
+
+# Node / Vite
+frontend/node_modules/
+frontend/dist/
+
+# Environment
+.env
+.env.local
