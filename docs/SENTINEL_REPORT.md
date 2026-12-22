@@ -5,9 +5,9 @@
 | Field | Details |
 |---|---|
 | **Project** | Sentinel — Real-Video Drone Security Analyst |
-| **Live Demo URL** | `[Insert your Railway public URL here]` |
-| **Video Walkthrough** | `[Insert your 5–8 min voiceover video link here]` |
-| **Stack** | Python · FastAPI · OpenCV · YOLOv8n ONNX (`cv2.dnn`) · Optional Gemini/OpenAI Vision · SQLite (`sqlite3`) · React + Tailwind + Vite |
+| **Live Demo URL** | https://sentinel-drone-production.up.railway.app/ |
+| **Source Repository** | https://github.com/Mahendra1706/sentinel-drone |
+| **Stack** | Python · FastAPI · OpenCV · YOLOv8n ONNX (`cv2.dnn`) · Gemini 3.1 Flash-Lite · SQLite (`sqlite3`) · React + Tailwind + Vite |
 
 ---
 
