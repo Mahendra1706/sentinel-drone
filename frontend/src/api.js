@@ -12,7 +12,7 @@ async function req(path, options = {}) {
       const data = await res.json()
       if (data.detail) msg = data.detail
     } catch {
-      // ignore
+      // ignore non-json error response
     }
     throw new Error(msg)
   }
@@ -36,10 +36,10 @@ export const api = {
   updateAlert: (alertId, status) =>
     req(`/alerts/${alertId}`, { method: 'PATCH', body: JSON.stringify({ status }) }),
   getChat: (id) => req(`/sessions/${id}/chat`),
-  sendChat: (id, question, apiKey = '') =>
+  sendChat: (id, question) =>
     req(`/sessions/${id}/chat`, {
       method: 'POST',
-      body: JSON.stringify({ question, ...(apiKey ? { api_key: apiKey } : {}) }),
+      body: JSON.stringify({ question }),
     }),
   videoUrl: (id) => `${BASE}/sessions/${id}/media/video`,
   frameUrl: (id, frameNumber, variant = 'annotated') =>
@@ -54,9 +54,16 @@ export function formatDuration(seconds) {
   return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
 }
 
-export function severityClass(sev) {
-  if (sev === 'critical') return 'bg-red-500/15 text-red-400 border border-red-500/40'
-  if (sev === 'high') return 'bg-orange-500/15 text-orange-400 border border-orange-500/40'
-  if (sev === 'medium') return 'bg-amber-500/10 text-amber-300 border border-amber-500/30'
-  return 'bg-zinc-800 text-zinc-300 border border-zinc-700'
+export function severityBadge(sev) {
+  if (sev === 'critical') return 'bg-rose-500/15 text-rose-300 border border-rose-500/35'
+  if (sev === 'high') return 'bg-orange-500/15 text-orange-300 border border-orange-500/35'
+  if (sev === 'medium') return 'bg-amber-500/12 text-amber-300 border border-amber-500/30'
+  return 'bg-white/[0.06] text-zinc-300 border border-white/[0.1]'
+}
+
+export function severityAccentBar(sev) {
+  if (sev === 'critical') return 'border-l-rose-500'
+  if (sev === 'high') return 'border-l-orange-500'
+  if (sev === 'medium') return 'border-l-amber-400'
+  return 'border-l-zinc-500'
 }

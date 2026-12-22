@@ -4,21 +4,47 @@
 
 @layer base {
   html, body {
-    background-color: #0b0d11;
-    color: #e5e7eb;
+    background-color: #07090d;
+    background-image: radial-gradient(ellipse 80% 45% at 50% -12%, rgba(56, 189, 248, 0.08), rgba(7, 9, 13, 0));
+    background-attachment: fixed;
+    color: #f4f4f5;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
 
   * {
     scrollbar-width: thin;
-    scrollbar-color: #272e3a #0f1218;
+    scrollbar-color: rgba(255, 255, 255, 0.12) transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  *::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.12);
+    border-radius: 9999px;
+  }
+  *::-webkit-scrollbar-thumb:hover {
+    background: rgba(255, 255, 255, 0.22);
   }
 }
 
-.surface {
-  @apply bg-[#11151c] border border-[#232936] rounded-lg;
+.card {
+  @apply bg-[#0d1118]/95 border border-white/[0.08] rounded-xl shadow-[inset_0_1px_0_rgba(255,255,255,0.04)];
 }
 
-.input-dark {
-  @apply bg-[#0b0d11] border border-[#2a3140] rounded-md px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-zinc-400;
+.card-subtle {
+  @apply bg-[#0a0d13] border border-white/[0.06] rounded-lg;
+}
+
+.input-field {
+  @apply bg-[#080b10] border border-white/[0.1] rounded-lg px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 transition-colors focus:outline-none focus:border-sky-400/60 focus:ring-1 focus:ring-sky-400/30;
+}
+
+.chip {
+  @apply inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium border border-white/[0.08] bg-white/[0.04] text-zinc-300;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
 }

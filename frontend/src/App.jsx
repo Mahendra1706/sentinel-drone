@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react'
+import { ChevronDown, ShieldCheck, Sparkles } from 'lucide-react'
 import { api } from './api'
 import AnalyzeView from './components/AnalyzeView'
 import ResultsView from './components/ResultsView'
@@ -19,8 +20,6 @@ export default function App() {
   const [activeJob, setActiveJob] = useState(null)
   const [modalFrame, setModalFrame] = useState(null)
   const [bootError, setBootError] = useState(null)
-  // Kept strictly in React memory for the current tab only (never stored in SQLite/localStorage)
-  const [providerKeys, setProviderKeys] = useState({ gemini: '', openai: '' })
 
   const refreshSessions = useCallback(async () => {
     try {
@@ -37,7 +36,6 @@ export default function App() {
     refreshSessions()
   }, [refreshSessions])
 
-  // Poll active background processing job until completed or failed
   useEffect(() => {
     if (!activeJob || (activeJob.status !== 'queued' && activeJob.status !== 'processing')) {
       return undefined
@@ -56,7 +54,7 @@ export default function App() {
       } catch {
         clearInterval(timer)
       }
-    }, 800)
+    }, 750)
     return () => clearInterval(timer)
   }, [activeJob, refreshSessions])
 
@@ -85,21 +83,32 @@ export default function App() {
   }
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) || null
+  const geminiReady = Boolean(config?.models?.gemini?.configured)
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#0b0d11] text-zinc-200">
-      {/* Minimal 3-section top navigation */}
-      <header className="border-b border-[#232936] bg-[#0e1117]">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
+    <div className="min-h-screen flex flex-col text-zinc-100">
+      {/* Sleek Sticky Header */}
+      <header className="sticky top-0 z-30 border-b border-white/[0.07] bg-[#07090d]/80 backdrop-blur-xl">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+          {/* Brand */}
           <button
             type="button"
             onClick={() => setTab('analyze')}
-            className="text-sm font-semibold tracking-wide text-zinc-100"
+            className="flex items-center gap-2.5 group shrink-0"
           >
-            Sentinel
+            <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-sky-400/20 to-indigo-500/15 border border-sky-400/30 flex items-center justify-center text-sky-300 shadow-[0_0_20px_rgba(56,189,248,0.12)]">
+              <ShieldCheck className="w-4 h-4" />
+            </div>
+            <div className="text-left leading-none">
+              <div className="text-sm font-semibold tracking-tight text-white">Sentinel</div>
+              <div className="text-[10px] text-zinc-500 font-medium tracking-wide mt-0.5 hidden sm:block">
+                DRONE INTELLIGENCE
+              </div>
+            </div>
           </button>
 
-          <nav className="flex items-center gap-1">
+          {/* Segmented 3-Tab Nav */}
+          <nav className="inline-flex items-center p-1 rounded-xl bg-white/[0.04] border border-white/[0.07]">
             {NAV.map((item) => {
               const active = tab === item.id
               return (
@@ -107,39 +116,56 @@ export default function App() {
                   key={item.id}
                   type="button"
                   onClick={() => setTab(item.id)}
-                  className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                  className={`px-3.5 sm:px-4 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1.5 ${
                     active
-                      ? 'bg-zinc-200 text-zinc-950'
-                      : 'text-zinc-400 hover:text-zinc-100 hover:bg-[#181d27]'
+                      ? 'bg-white text-zinc-950 shadow-sm'
+                      : 'text-zinc-400 hover:text-zinc-100'
                   }`}
                 >
+                  {item.id === 'analyst' && <Sparkles className={`w-3 h-3 ${active ? 'text-sky-600' : 'text-sky-400/80'}`} />}
                   {item.label}
                 </button>
               )
             })}
           </nav>
 
-          <div className="hidden sm:block min-w-[160px] text-right">
+          {/* Right Status + Session Selector */}
+          <div className="hidden md:flex items-center gap-2.5 shrink-0">
+            <span
+              className={`chip font-mono text-[10px] ${
+                geminiReady
+                  ? 'border-emerald-500/25 bg-emerald-500/[0.08] text-emerald-300'
+                  : 'border-white/[0.08] bg-white/[0.03] text-zinc-400'
+              }`}
+              title={geminiReady ? 'Gemini multimodal chat connected' : 'Set GEMINI_API_KEY in backend/.env or Railway Variables'}
+            >
+              <span className={`w-1.5 h-1.5 rounded-full ${geminiReady ? 'bg-emerald-400' : 'bg-zinc-500'}`} />
+              {geminiReady ? 'Gemini AI' : 'SQLite Mode'}
+            </span>
+
             {sessions.length > 0 && (
-              <select
-                value={activeSessionId || ''}
-                onChange={(e) => handleOpenSession(e.target.value)}
-                className="bg-[#0b0d11] border border-[#2a3140] rounded-md px-2 py-1 text-xs text-zinc-300 max-w-[200px]"
-              >
-                {sessions.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
+              <div className="relative">
+                <select
+                  value={activeSessionId || ''}
+                  onChange={(e) => handleOpenSession(e.target.value)}
+                  className="appearance-none bg-[#0d1118] border border-white/[0.1] rounded-lg pl-3 pr-8 py-1.5 text-xs text-zinc-200 max-w-[180px] truncate focus:outline-none focus:border-sky-400/50 cursor-pointer"
+                >
+                  {sessions.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown className="w-3.5 h-3.5 text-zinc-500 pointer-events-none absolute right-2.5 top-2" />
+              </div>
             )}
           </div>
         </div>
       </header>
 
-      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-7">
+      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-8 sm:py-10">
         {bootError && (
-          <div className="mb-5 rounded-md border border-red-500/40 bg-red-500/10 px-4 py-2.5 text-xs text-red-300">
+          <div className="mb-6 rounded-xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-xs text-rose-200">
             Backend connection error: {bootError}
           </div>
         )}
@@ -149,8 +175,6 @@ export default function App() {
             config={config}
             sessions={sessions}
             activeJob={activeJob}
-            providerKeys={providerKeys}
-            setProviderKeys={setProviderKeys}
             onStartJob={handleStartJob}
             onOpenSession={handleOpenSession}
             onDeleteSession={handleDeleteSession}
@@ -168,7 +192,8 @@ export default function App() {
         {tab === 'analyst' && (
           <AnalystView
             session={activeSession}
-            providerKeys={providerKeys}
+            geminiConfigured={geminiReady}
+            geminiModel={config?.models?.gemini?.model}
             onInspectFrame={setModalFrame}
             onGoAnalyze={() => setTab('analyze')}
           />
