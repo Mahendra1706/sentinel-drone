@@ -55,15 +55,15 @@ export function formatDuration(seconds) {
 }
 
 export function severityBadge(sev) {
-  if (sev === 'critical') return 'bg-rose-500/15 text-rose-300 border border-rose-500/35'
-  if (sev === 'high') return 'bg-orange-500/15 text-orange-300 border border-orange-500/35'
-  if (sev === 'medium') return 'bg-amber-500/12 text-amber-300 border border-amber-500/30'
-  return 'bg-white/[0.06] text-zinc-300 border border-white/[0.1]'
+  if (sev === 'critical') return 'bg-[#2a1215] text-[#f87171] border border-[#5c1e24]'
+  if (sev === 'high') return 'bg-[#281a0f] text-[#fb923c] border border-[#593317]'
+  if (sev === 'medium') return 'bg-[#241f11] text-[#fbbf24] border border-[#4f411b]'
+  return 'bg-[#1a1d21] text-[#a6acb6] border border-[#2c3037]'
 }
 
 export function severityAccentBar(sev) {
-  if (sev === 'critical') return 'border-l-rose-500'
-  if (sev === 'high') return 'border-l-orange-500'
-  if (sev === 'medium') return 'border-l-amber-400'
-  return 'border-l-zinc-500'
+  if (sev === 'critical') return 'border-l-[#dc2626]'
+  if (sev === 'high') return 'border-l-[#ea580c]'
+  if (sev === 'medium') return 'border-l-[#d97706]'
+  return 'border-l-[#525863]'
 }

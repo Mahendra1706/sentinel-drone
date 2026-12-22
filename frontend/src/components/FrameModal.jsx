@@ -24,38 +24,30 @@ export default function FrameModal({ sessionId, frame, onClose }) {
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-4"
       onClick={onClose}
     >
       <div
-        className="card w-full max-w-4xl overflow-hidden shadow-2xl"
+        className="panel w-full max-w-4xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-5 py-3.5 border-b border-white/[0.07] flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3 text-sm">
-            <span className="font-mono font-semibold text-white tabular">
-              F-{String(frame.frame_number).padStart(3, '0')}
-            </span>
-            <span className="chip font-mono tabular">{frame.timestamp_label}</span>
-          </div>
-
-          <div className="flex items-center gap-2.5">
-            <div className="inline-flex p-0.5 rounded-lg bg-[#07090d] border border-white/[0.08] text-xs">
+        <div className="px-4 py-2.5 border-b border-[#22252a] bg-[#0e1013] flex flex-wrap items-center justify-between gap-2">
+          <span className="font-mono text-[12px] text-[#f1f2f4] tabular">
+            F-{String(frame.frame_number).padStart(3, '0')} &nbsp;·&nbsp; {frame.timestamp_label}
+          </span>
+          <div className="flex items-center gap-2">
+            <div className="inline-flex border border-[#2a2e35] rounded overflow-hidden text-[11px]">
               <button
                 type="button"
                 onClick={() => setVariant('annotated')}
-                className={`px-3 py-1 rounded-md transition-all ${
-                  variant === 'annotated' ? 'bg-white text-zinc-950 font-medium shadow-sm' : 'text-zinc-400 hover:text-zinc-100'
-                }`}
+                className={`px-2.5 py-1 ${variant === 'annotated' ? 'bg-[#e6e7ea] text-[#0c0d0f] font-medium' : 'bg-[#0c0d0f] text-[#848a94] hover:text-[#e6e7ea]'}`}
               >
                 Annotated
               </button>
               <button
                 type="button"
                 onClick={() => setVariant('original')}
-                className={`px-3 py-1 rounded-md transition-all ${
-                  variant === 'original' ? 'bg-white text-zinc-950 font-medium shadow-sm' : 'text-zinc-400 hover:text-zinc-100'
-                }`}
+                className={`px-2.5 py-1 ${variant === 'original' ? 'bg-[#e6e7ea] text-[#0c0d0f] font-medium' : 'bg-[#0c0d0f] text-[#848a94] hover:text-[#e6e7ea]'}`}
               >
                 Original
               </button>
@@ -63,38 +55,37 @@ export default function FrameModal({ sessionId, frame, onClose }) {
             <a
               href={imgSrc}
               download={`sentinel_F${String(frame.frame_number).padStart(3, '0')}_${variant}.jpg`}
-              title="Download frame"
-              className="p-1.5 rounded-lg border border-white/[0.08] text-zinc-400 hover:text-white hover:bg-white/[0.05] transition-colors"
+              className="p-1.5 rounded border border-[#2a2e35] text-[#a6acb6] hover:text-white"
+              title="Download JPEG"
             >
-              <Download className="w-4 h-4" />
+              <Download className="w-3.5 h-3.5" />
             </a>
             <button
               type="button"
               onClick={onClose}
-              className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/[0.06] transition-colors"
+              className="p-1.5 rounded text-[#848a94] hover:text-white"
+              title="Close (Esc)"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
         </div>
-
-        <div className="bg-[#050608] flex items-center justify-center max-h-[72vh] overflow-hidden">
+        <div className="bg-black flex items-center justify-center max-h-[72vh] overflow-hidden">
           <img
             src={imgSrc}
             alt={`Evidence frame ${frame.frame_number}`}
             className="max-h-[72vh] w-auto object-contain"
           />
         </div>
-
-        <div className="px-5 py-3 border-t border-white/[0.07] flex flex-wrap items-center justify-between gap-2 text-xs">
-          <span className="text-zinc-200">{frame.scene_caption || 'Extracted evidence frame.'}</span>
+        <div className="px-4 py-2.5 border-t border-[#22252a] bg-[#0e1013] flex flex-wrap justify-between gap-2 text-[12px]">
+          <span className="text-[#d0d3d9]">{frame.scene_caption || 'Extracted evidence frame.'}</span>
           {frame.lat != null && frame.lon != null ? (
-            <span className="font-mono text-zinc-400 tabular">
+            <span className="font-mono text-[11px] text-[#848a94] tabular">
               {frame.lat.toFixed(5)}, {frame.lon.toFixed(5)}
-              {frame.altitude_m != null ? ` · Alt ${frame.altitude_m.toFixed(1)}m` : ''}
+              {frame.altitude_m != null ? ` · ${frame.altitude_m.toFixed(1)}m` : ''}
             </span>
           ) : frame.telemetry_explicit_absent ? (
-            <span className="font-mono text-zinc-500">Video-only · No telemetry</span>
+            <span className="font-mono text-[11px] text-[#6d7480]">video-only</span>
           ) : null}
         </div>
       </div>
