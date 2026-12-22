@@ -12,33 +12,37 @@ const SUGGESTIONS = [
 ]
 
 function MarkdownBlock({ text }) {
+  const renderInline = (content) => {
+    const parts = content.split(/(\*\*[^*]+\*\*|`[^`]+`)/g)
+    return parts.map((p, j) => {
+      if (p.startsWith('**') && p.endsWith('**')) {
+        return <strong key={j} className="text-white font-semibold">{p.slice(2, -2)}</strong>
+      }
+      if (p.startsWith('`') && p.endsWith('`')) {
+        return (
+          <code key={j} className="px-1.5 py-0.5 rounded bg-white/[0.08] text-sky-200 font-mono text-xs">
+            {p.slice(1, -1)}
+          </code>
+        )
+      }
+      return <span key={j}>{p}</span>
+    })
+  }
+
   return (
     <div className="space-y-1.5 text-sm leading-relaxed">
       {text.split('\n').map((line, i) => {
-        if (!line.trim()) return <div key={i} className="h-1" />
-        const parts = line.split(/(\*\*[^*]+\*\*|`[^`]+`)/g)
-        const nodes = parts.map((p, j) => {
-          if (p.startsWith('**') && p.endsWith('**')) {
-            return <strong key={j} className="text-white font-semibold">{p.slice(2, -2)}</strong>
-          }
-          if (p.startsWith('`') && p.endsWith('`')) {
-            return (
-              <code key={j} className="px-1.5 py-0.5 rounded bg-white/[0.08] text-sky-200 font-mono text-xs">
-                {p.slice(1, -1)}
-              </code>
-            )
-          }
-          return <span key={j}>{p}</span>
-        })
-        if (line.trim().startsWith('- ') || line.trim().startsWith('* ')) {
+        const trimmed = line.trim()
+        if (!trimmed) return <div key={i} className="h-1" />
+        if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
           return (
             <div key={i} className="pl-3.5 flex gap-2 text-zinc-200">
-              <span className="text-sky-400">•</span>
-              <span>{nodes.slice(0)}</span>
+              <span className="text-sky-400 shrink-0">•</span>
+              <span>{renderInline(trimmed.slice(2))}</span>
             </div>
           )
         }
-        return <p key={i} className="text-zinc-200">{nodes}</p>
+        return <p key={i} className="text-zinc-200">{renderInline(line)}</p>
       })}
     </div>
   )

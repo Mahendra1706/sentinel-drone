@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import mimetypes
 import shutil
 from collections import Counter
@@ -14,7 +15,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .analyst import answer_question
 from .config import (
@@ -45,6 +46,14 @@ class RuleUpdateBody(BaseModel):
 
 class ChatBody(BaseModel):
     question: str = Field(..., min_length=2, max_length=600)
+
+    @field_validator("question")
+    @classmethod
+    def strip_question(cls, v: str) -> str:
+        s = v.strip()
+        if len(s) < 2:
+            raise ValueError("Question must contain at least 2 non-whitespace characters.")
+        return s
 
 
 def create_app(db_path: Optional[Path | str] = None) -> FastAPI:
@@ -137,7 +146,12 @@ def create_app(db_path: Optional[Path | str] = None) -> FastAPI:
         session_dir.mkdir(parents=True, exist_ok=True)
         video_path = session_dir / f"video{ext}"
 
-        # Save video with size limit check
+        # Guard sample_interval_sec against NaN/Inf/negative values
+        if not math.isfinite(sample_interval_sec):
+            sample_interval_sec = 2.0
+        safe_interval = max(0.5, min(30.0, sample_interval_sec))
+
+        # Save video with empty-file & size-limit checks
         max_bytes = MAX_UPLOAD_MB * 1024 * 1024
         written = 0
         try:
@@ -153,6 +167,8 @@ def create_app(db_path: Optional[Path | str] = None) -> FastAPI:
                             detail=f"Video exceeds max upload size of {MAX_UPLOAD_MB} MB.",
                         )
                     out.write(chunk)
+            if written == 0:
+                raise HTTPException(status_code=400, detail="Uploaded video file is empty (0 bytes).")
             # Fail fast if file isn't a decodable video
             inspect_video(video_path)
         except HTTPException:
@@ -172,7 +188,7 @@ def create_app(db_path: Optional[Path | str] = None) -> FastAPI:
                 "filename": video.filename,
                 "video_path": str(video_path),
                 "mime_type": mime,
-                "sample_interval_sec": max(0.5, min(30.0, sample_interval_sec)),
+                "sample_interval_sec": safe_interval,
                 "confidence_threshold": DEFAULT_CONFIDENCE_THRESHOLD,
                 "perception_mode": "yolov8n",
                 "restricted_region": restricted_region,
@@ -221,7 +237,13 @@ def create_app(db_path: Optional[Path | str] = None) -> FastAPI:
         end_sec: Optional[float] = Query(default=None),
     ) -> dict:
         session = require_session(session_id)
+        # Handle inverted time range gracefully
+        if start_sec is not None and end_sec is not None and start_sec > end_sec:
+            start_sec, end_sec = end_sec, start_sec
+
         all_obs = db.get_observations(session_id)
+        all_frames = db.get_frames(session_id)
+        telemetry_matched = sum(1 for f in all_frames if f.get("lat") is not None or f.get("altitude_m") is not None)
         frames = db.get_frames(
             session_id,
             q=q,
@@ -247,6 +269,7 @@ def create_app(db_path: Optional[Path | str] = None) -> FastAPI:
                 "total_frames": session["processed_frames"],
                 "total_detections": len(all_obs),
                 "unique_tracks": len(tracks),
+                "telemetry_matched_frames": telemetry_matched,
                 "alerts_total": len(alerts),
                 "suspicion_alerts": sum(1 for a in alerts if a["evidence_kind"] == "potential_suspicion"),
                 "confirmed_notices": sum(1 for a in alerts if a["evidence_kind"] == "confirmed_observation"),

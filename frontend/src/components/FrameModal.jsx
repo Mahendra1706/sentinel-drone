@@ -93,9 +93,9 @@ export default function FrameModal({ sessionId, frame, onClose }) {
               {frame.lat.toFixed(5)}, {frame.lon.toFixed(5)}
               {frame.altitude_m != null ? ` · Alt ${frame.altitude_m.toFixed(1)}m` : ''}
             </span>
-          ) : (
+          ) : frame.telemetry_explicit_absent ? (
             <span className="font-mono text-zinc-500">Video-only · No telemetry</span>
-          )}
+          ) : null}
         </div>
       </div>
     </div>

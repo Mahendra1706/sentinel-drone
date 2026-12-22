@@ -18,7 +18,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from .config import format_timestamp
+from .config import DEFAULT_GEMINI_MODEL, GEMINI_FALLBACK_MODELS, format_timestamp
 from .database import SentinelDB
 
 
@@ -101,6 +101,12 @@ def _select_frames_for_gemini(
         ordered = sorted(frames, key=lambda f: abs(f["timestamp_sec"] - t_sec))
         return sorted(ordered[:2], key=lambda f: f["frame_number"])
 
+    # 2.5. Compare start vs end / what changed over time
+    if any(w in q for w in ["compare", "start and end", "beginning", "changed over time", "difference between"]):
+        if len(frames) >= 2:
+            return [frames[0], frames[-1]]
+        return frames
+
     # 3. Alert / suspicious questions -> attach supporting alert frames
     if alerts and any(w in q for w in ["suspicious", "alert", "threat", "unusual", "restricted", "loiter", "lingering", "bag"]):
         alert_nums = []
@@ -148,12 +154,19 @@ def _call_gemini_multimodal(
 ) -> tuple[str | None, str | None, str]:
     """Call Gemini API with grounded SQLite JSON + base64 JPEG frames.
 
-    Returns (answer_text, warning_message, model_used).
+    Automatically falls back across live Flash-Lite / Flash models if a configured model
+    is deprecated (404), rate-limited (429), or temporarily overloaded (503).
     """
     api_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
-    model = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash").strip()
+    configured = (os.environ.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL).strip()
     if not api_key:
-        return None, "GEMINI_API_KEY is not configured on the server; showing direct SQLite analysis.", model
+        return None, "GEMINI_API_KEY is not configured on the server; showing direct SQLite analysis.", configured
+
+    # Ordered deduplicated candidate list
+    candidates: list[str] = []
+    for m in [configured, *GEMINI_FALLBACK_MODELS]:
+        if m and m not in candidates:
+            candidates.append(m)
 
     system_prompt = (
         "You are Sentinel, a concise, accurate drone security video analyst.\n"
@@ -162,15 +175,17 @@ def _call_gemini_multimodal(
         "2. One or more actual extracted JPEG frames from the uploaded video (labeled with frame number and timestamp).\n\n"
         "Rules:\n"
         "- Answer clearly, concisely, and factually.\n"
-        "- When describing what happens at a specific timestamp or frame, use BOTH the attached image(s) and the detection data so you can describe visual details accurately (scene layout, colors, lighting, motion cues, surroundings).\n"
+        "- When describing what happens at a specific timestamp or frame, combine BOTH the attached image(s) and the detection data to describe visible details accurately (scene layout, colors, lighting, motion cues, surroundings).\n"
         "- Always cite frame numbers (e.g., F-004) and timestamps (MM:SS).\n"
         "- Clearly distinguish confirmed visual observations from potential suspicious activities.\n"
+        "- If asked to read a license plate, face, or small text that is not clearly legible in the attached frame, state plainly that it cannot be read reliably.\n"
         "- If telemetry is absent (has_telemetry=false), state plainly that analysis is video-only — NEVER invent GPS coordinates or altitude.\n"
-        "- Never fabricate objects, identities, or license plates that are not clearly visible."
+        "- Never fabricate objects, identities, or events absent from the evidence.\n"
+        "- When asked for recommendations or next steps, tie them strictly to actual observed events/alerts."
     )
 
     parts: list[dict[str, Any]] = [
-        {"text": f"{system_prompt}\n\nUSER QUESTION:\n{question}\n\nSTORED SQLITE EVIDENCE:\n{json.dumps(context_bundle, default=str)[:10000]}"}
+        {"text": f"{system_prompt}\n\nUSER QUESTION:\n{question}\n\nSTORED SQLITE EVIDENCE:\n{json.dumps(context_bundle, default=str)[:12000]}"}
     ]
 
     for f in selected_frames:
@@ -184,35 +199,44 @@ def _call_gemini_multimodal(
         except OSError:
             continue
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     body = json.dumps(
         {
             "contents": [{"parts": parts}],
-            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 700},
+            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 750},
         }
     ).encode("utf-8")
 
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers={
-            "Content-Type": "application/json",
-            "x-goog-api-key": api_key,
-        },
-    )
+    last_error = ""
+    for model in candidates:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": api_key,
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=18) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+            return text, None, f"gemini:{model}"
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="ignore")[:180]
+            last_error = f"HTTP {exc.code} on {model}"
+            # Retry next model on deprecated/unavailable/rate-limit errors; stop on auth failures
+            if exc.code in {404, 429, 500, 502, 503, 504}:
+                continue
+            return None, f"Gemini API error (HTTP {exc.code}). Showing direct SQLite evidence instead. {detail}", model
+        except (urllib.error.URLError, TimeoutError) as exc:
+            last_error = f"Timeout/network on {model}: {exc}"
+            continue
+        except (KeyError, IndexError, ValueError, json.JSONDecodeError) as exc:
+            last_error = f"Malformed response from {model}: {exc}"
+            continue
 
-    try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-        return text, None, f"gemini:{model}"
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="ignore")[:220]
-        return None, f"Gemini API error (HTTP {exc.code}). Showing direct SQLite evidence instead. {detail}", model
-    except (urllib.error.URLError, TimeoutError) as exc:
-        return None, f"Could not reach Gemini API ({exc}). Showing direct SQLite evidence instead.", model
-    except (KeyError, IndexError, ValueError, json.JSONDecodeError) as exc:
-        return None, f"Unexpected Gemini response ({exc}). Showing direct SQLite evidence instead.", model
+    return None, f"Gemini API unavailable ({last_error}). Showing direct SQLite evidence instead.", configured
 
 
 def _deterministic_sqlite_answer(

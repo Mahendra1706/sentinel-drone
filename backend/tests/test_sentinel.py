@@ -49,11 +49,83 @@ def test_rejects_invalid_video_and_corrupt_mp4(client):
     assert r1.status_code == 400
     assert "MP4, MOV, or AVI" in r1.json()["detail"]
 
+    r_empty = client.post(
+        "/api/videos/analyze",
+        files={"video": ("empty.mp4", b"", "video/mp4")},
+    )
+    assert r_empty.status_code == 400
+    assert "empty" in r_empty.json()["detail"].lower()
+
     r2 = client.post(
         "/api/videos/analyze",
         files={"video": ("broken.mp4", b"not real mp4 bytes", "video/mp4")},
     )
     assert r2.status_code == 400
+
+
+def test_whitespace_chat_and_inverted_time_filters(client, tmp_path, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    vid = tmp_path / "edge.mp4"
+    _make_mp4(vid, seconds=4.0)
+
+    sess = client.post(
+        "/api/videos/analyze",
+        files={"video": ("edge.mp4", vid.read_bytes(), "video/mp4")},
+        data={"sample_interval_sec": "nan", "sync": "true"},
+    ).json()
+    assert sess["status"] == "completed"
+    assert sess["sample_interval_sec"] == 2.0
+
+    # Whitespace-only chat rejected
+    bad_chat = client.post(f"/api/sessions/{sess['id']}/chat", json={"question": "    "})
+    assert bad_chat.status_code == 422
+
+    # Inverted start_sec > end_sec still returns frames in range cleanly
+    res = client.get(f"/api/sessions/{sess['id']}/results?start_sec=3&end_sec=0").json()
+    assert len(res["frames"]) >= 2
+
+    # Delete removes session cleanly; second delete returns 404
+    assert client.delete(f"/api/sessions/{sess['id']}").status_code == 200
+    assert client.delete(f"/api/sessions/{sess['id']}").status_code == 404
+
+
+def test_corrupt_gps_bounds_nulled_honestly():
+    samples = parse_telemetry_bytes(
+        "corrupt_gps.csv",
+        b"timestamp_sec,lat,lon,altitude_m\n0,999.0,-400.0,18.5\n",
+    )
+    assert samples[0]["lat"] is None
+    assert samples[0]["lon"] is None
+    assert samples[0]["altitude_m"] == 18.5
+
+
+def test_compare_start_end_selects_first_and_last_frames():
+    frames = [
+        {"frame_number": 1, "timestamp_sec": 0.0, "timestamp_label": "00:00", "observations": []},
+        {"frame_number": 2, "timestamp_sec": 5.0, "timestamp_label": "00:05", "observations": []},
+        {"frame_number": 3, "timestamp_sec": 10.0, "timestamp_label": "00:10", "observations": []},
+    ]
+    picked = _select_frames_for_gemini("Compare the start and end of the video", frames, [])
+    assert [f["frame_number"] for f in picked] == [1, 3]
+
+
+def test_occluded_parked_vehicle_does_not_trigger_reentry():
+    tracker = SpatialTemporalTracker(sample_interval_sec=2.0)
+    parked = {
+        "object_type": "vehicle", "subtype": "car", "color": "white",
+        "label": "white car", "confidence": 0.9,
+        "bbox": [100, 100, 180, 160], "bbox_norm": [0.3, 0.3, 0.55, 0.5],
+        "region": "center", "activity": "detected", "description": "white car",
+        "perception_model": "yolov8n-onnx",
+    }
+    tracker.update(1, 0.0, "00:00", [parked])
+    tracker.update(2, 2.0, "00:02", [parked])  # marks stationary
+    tracker.update(3, 4.0, "00:04", [])        # brief occlusion frame 1
+    tracker.update(4, 6.0, "00:06", [])        # brief occlusion frame 2 (marks exited)
+    _, tracks, evs = tracker.update(5, 8.0, "00:08", [parked])
+    assert tracks[0]["entry_count"] == 1
+    assert not any(e["event_type"] == "reentry" for e in evs)
 
 
 def test_chat_reports_honest_warning_when_gemini_key_missing(client, tmp_path, monkeypatch):

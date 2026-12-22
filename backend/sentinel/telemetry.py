@@ -111,10 +111,16 @@ def parse_telemetry_bytes(filename: str, content: bytes) -> list[dict[str, Any]]
         t_sec = _parse_time_value(ts_raw, base_epoch=base_epoch)
         lat = _to_float(_pick(row, "lat", "latitude", "gps_lat"))
         lon = _to_float(_pick(row, "lon", "lng", "longitude", "gps_lon"))
-        alt = _to_float(_pick(row, "alt", "altitude", "altitude_m", "alt_m"))
+        alt = _to_float(_pick(row, "alt", "altitude", "altitude_m", "alt_m", "rel_alt", "relative_altitude", "elevation", "ele"))
         speed = _to_float(_pick(row, "speed", "speed_mps", "velocity"))
         heading = _to_float(_pick(row, "heading", "heading_deg", "yaw"))
         zone = _pick(row, "zone", "location", "area")
+
+        # Validate geographic coordinate bounds honestly instead of storing corrupt GPS numbers
+        if lat is not None and not (-90.0 <= lat <= 90.0):
+            lat = None
+        if lon is not None and not (-180.0 <= lon <= 180.0):
+            lon = None
 
         if t_sec is None:
             continue

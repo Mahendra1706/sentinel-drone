@@ -149,6 +149,15 @@ RESTRICTED_REGIONS: dict[str, dict[str, Any]] = {
 }
 
 
+DEFAULT_GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite").strip() or "gemini-3.1-flash-lite"
+GEMINI_FALLBACK_MODELS = [
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-3.8-flash",
+]
+
+
 def get_llm_status() -> dict[str, Any]:
     """Return honest configuration status for YOLOv8n detector and Gemini AI Analyst chat."""
     gemini_ok = bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
@@ -161,7 +170,7 @@ def get_llm_status() -> dict[str, Any]:
         },
         "gemini": {
             "configured": gemini_ok,
-            "model": os.environ.get("GEMINI_MODEL", "gemini-2.0-flash"),
+            "model": os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL),
             "role": "Multimodal frame-grounded Ask Analyst chat",
         },
     }

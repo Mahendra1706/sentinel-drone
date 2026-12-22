@@ -43,6 +43,15 @@ export default function AnalyzeView({
       setError(`Unsupported file type "${ext}". Please upload an MP4, MOV, or AVI video.`)
       return
     }
+    const maxMb = config?.max_upload_mb || 250
+    if (file.size === 0) {
+      setError('Selected video file is empty (0 bytes).')
+      return
+    }
+    if (file.size > maxMb * 1024 * 1024) {
+      setError(`Video exceeds the ${maxMb} MB upload limit.`)
+      return
+    }
     setVideoFile(file)
     if (!sessionName) {
       setSessionName(file.name.replace(/\.[^/.]+$/, ''))

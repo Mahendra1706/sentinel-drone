@@ -44,8 +44,22 @@ export default function ResultsView({ sessionId, onInspectFrame, onGoAnalyze }) 
   const [startSec, setStartSec] = useState('')
   const [endSec, setEndSec] = useState('')
   const [detectionsOnly, setDetectionsOnly] = useState(true)
+  const [videoPlaybackError, setVideoPlaybackError] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
+
+  useEffect(() => {
+    setVideoPlaybackError(false)
+  }, [sessionId])
+
+  const hasFilters = Boolean(q.trim() || objectType !== 'all' || activity !== 'all' || startSec.trim() || endSec.trim())
+  const clearFilters = () => {
+    setQ('')
+    setObjectType('all')
+    setActivity('all')
+    setStartSec('')
+    setEndSec('')
+  }
 
   const load = useCallback(async () => {
     if (!sessionId) return
@@ -76,6 +90,15 @@ export default function ResultsView({ sessionId, onInspectFrame, onGoAnalyze }) 
     const t = setTimeout(load, 150)
     return () => clearTimeout(t)
   }, [load])
+
+  // Keep polling if user opened a session that is still processing
+  useEffect(() => {
+    if (!data?.session || (data.session.status !== 'queued' && data.session.status !== 'processing')) {
+      return undefined
+    }
+    const iv = setInterval(load, 1000)
+    return () => clearInterval(iv)
+  }, [data?.session?.status, load])
 
   const jumpTo = (frameNumber, sec) => {
     setSelectedFrameNum(frameNumber)
@@ -145,7 +168,9 @@ export default function ResultsView({ sessionId, onInspectFrame, onGoAnalyze }) 
               <h1 className="text-xl font-semibold tracking-tight text-white">{session.name}</h1>
               <span className="chip font-mono text-[10px]">YOLOv8n</span>
               <span className="chip font-mono text-[10px]">
-                {session.has_telemetry ? `${session.telemetry_count} telemetry pts` : 'Video-only'}
+                {session.has_telemetry
+                  ? `Telemetry: ${stats.telemetry_matched_frames ?? 0}/${stats.total_frames} frames`
+                  : 'Video-only'}
               </span>
             </div>
             <p className="text-sm text-zinc-300 leading-relaxed">{summary || 'No summary generated.'}</p>
@@ -207,13 +232,23 @@ export default function ResultsView({ sessionId, onInspectFrame, onGoAnalyze }) 
             <span className="font-medium text-zinc-200">Source Video</span>
             <span className="font-mono text-zinc-500 truncate max-w-[65%]">{session.filename}</span>
           </div>
-          <div className="bg-[#040507] flex-1 flex items-center justify-center">
-            <video
-              ref={videoRef}
-              src={api.videoUrl(sessionId)}
-              controls
-              className="w-full max-h-80 object-contain"
-            />
+          <div className="bg-[#040507] flex-1 flex items-center justify-center min-h-[220px]">
+            {videoPlaybackError ? (
+              <div className="p-6 text-center text-xs text-zinc-400 max-w-sm space-y-1.5">
+                <div className="text-zinc-200 font-medium">Browser cannot decode this video codec inline</div>
+                <div>
+                  Sentinel successfully extracted and analyzed the frames with OpenCV. Use the Evidence Frame viewer and table to inspect every timestamp.
+                </div>
+              </div>
+            ) : (
+              <video
+                ref={videoRef}
+                src={api.videoUrl(sessionId)}
+                controls
+                onError={() => setVideoPlaybackError(true)}
+                className="w-full max-h-80 object-contain"
+              />
+            )}
           </div>
           {/* Quick-jump detection marker bar */}
           {frames.length > 1 && session.duration_sec > 0 && (
@@ -491,6 +526,17 @@ export default function ResultsView({ sessionId, onInspectFrame, onGoAnalyze }) 
               className="w-1/2 input-field py-1.5 text-xs font-mono tabular"
             />
           </div>
+          {hasFilters && (
+            <div className="lg:col-span-5 flex justify-end">
+              <button
+                type="button"
+                onClick={clearFilters}
+                className="text-[11px] text-sky-300 hover:text-sky-200 underline underline-offset-2"
+              >
+                Clear all filters
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="card overflow-hidden">

@@ -138,8 +138,20 @@ def process_video_session(
         alert_count = 0
 
         for idx, t_sec in enumerate(sample_times, start=1):
-            cap.set(cv2.CAP_PROP_POS_MSEC, t_sec * 1000.0)
+            # Stop cleanly if the session was deleted mid-processing
+            if db.get_session(session_id) is None:
+                cap.release()
+                return
+
+            # Prefer frame-index seek (more reliable than POS_MSEC on AVI/MOV/VFR streams)
+            target_frame_idx = max(0, int(round(t_sec * meta["fps"])))
+            if meta["total_frames"] > 0:
+                target_frame_idx = min(target_frame_idx, meta["total_frames"] - 1)
+            cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame_idx)
             ok, bgr_frame = cap.read()
+            if not ok or bgr_frame is None:
+                cap.set(cv2.CAP_PROP_POS_MSEC, t_sec * 1000.0)
+                ok, bgr_frame = cap.read()
             if not ok or bgr_frame is None:
                 continue
 
@@ -159,8 +171,9 @@ def process_video_session(
             raw_dets = detect_objects_yolo(bgr_frame, confidence_threshold=conf_thresh)
             scene_caption = ""
 
-            # Optional telemetry correlation (strictly None if absent)
-            telem = correlate_telemetry(telemetry_samples, t_sec) if telemetry_samples else None
+            # Optional telemetry correlation (window scales sensibly with sample interval)
+            max_gap = max(5.0, interval_sec * 1.5)
+            telem = correlate_telemetry(telemetry_samples, t_sec, max_gap_sec=max_gap) if telemetry_samples else None
 
             enriched_dets, track_snapshots, events = tracker.update(
                 frame_number=idx,

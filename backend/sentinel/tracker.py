@@ -181,10 +181,17 @@ class SpatialTemporalTracker:
                 prev_gap = frame_number - self._last_seen_frame_idx.get(code, frame_number)
                 dt = max(0.0, timestamp_sec - tr["last_seen_sec"])
 
-                # Detect re-entry after track was absent
-                is_reentry = code in self._exited_tracks or prev_gap >= 3
-                if is_reentry:
+                # Detect re-entry after track was absent, ignoring momentary occlusions of stationary/parked objects
+                moved_dist = 0.0
+                if det_box and tr.get("last_box"):
+                    moved_dist = _dist(_center(det_box), _center(tr["last_box"]))
+
+                is_reentry = (code in self._exited_tracks or prev_gap >= 3) and (
+                    not tr.get("is_stationary") or moved_dist >= 0.08
+                )
+                if code in self._exited_tracks:
                     self._exited_tracks.discard(code)
+                if is_reentry:
                     tr["entry_count"] += 1
                     events.append(
                         {
@@ -198,10 +205,6 @@ class SpatialTemporalTracker:
                             "description": f"Previously seen at {tr['last_timestamp']}; re-appeared at {timestamp_label}.",
                         }
                     )
-
-                moved_dist = 0.0
-                if det_box and tr.get("last_box"):
-                    moved_dist = _dist(_center(det_box), _center(tr["last_box"]))
 
                 tr["last_seen_sec"] = timestamp_sec
                 tr["last_timestamp"] = timestamp_label
