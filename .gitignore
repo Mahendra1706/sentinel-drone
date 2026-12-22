@@ -21,3 +21,5 @@ frontend/dist/
 # Environment
 .env
 .env.local
+backend/.env
+backend/.env.local

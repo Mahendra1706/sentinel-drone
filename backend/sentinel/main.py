@@ -20,6 +20,7 @@ from .analyst import answer_question
 from .config import (
     ALLOWED_TELEMETRY_EXTENSIONS,
     ALLOWED_VIDEO_EXTENSIONS,
+    DEFAULT_CONFIDENCE_THRESHOLD,
     FRONTEND_DIST,
     MAX_UPLOAD_MB,
     MEDIA_DIR,
@@ -44,7 +45,6 @@ class RuleUpdateBody(BaseModel):
 
 class ChatBody(BaseModel):
     question: str = Field(..., min_length=2, max_length=600)
-    api_key: Optional[str] = None
 
 
 def create_app(db_path: Optional[Path | str] = None) -> FastAPI:
@@ -93,10 +93,7 @@ def create_app(db_path: Optional[Path | str] = None) -> FastAPI:
         telemetry: Optional[UploadFile] = File(default=None),
         session_name: Optional[str] = Form(default=None),
         sample_interval_sec: float = Form(default=2.0),
-        confidence_threshold: float = Form(default=0.35),
-        perception_mode: str = Form(default="yolov8n"),
         restricted_region: str = Form(default="none"),
-        api_key: Optional[str] = Form(default=None),
         sync: bool = Form(default=False),
     ) -> dict:
         if not video.filename:
@@ -108,25 +105,11 @@ def create_app(db_path: Optional[Path | str] = None) -> FastAPI:
                 detail=f"Unsupported video format '{ext}'. Upload MP4, MOV, or AVI.",
             )
 
-        if perception_mode not in {"yolov8n", "openai", "gemini"}:
-            raise HTTPException(status_code=400, detail="Invalid perception_mode. Use yolov8n, openai, or gemini.")
-
-        clean_key = (api_key or "").strip() or None
         status_info = get_llm_status()
-        if perception_mode == "yolov8n" and not status_info["local_yolov8"]["available"]:
+        if not status_info["local_yolov8"]["available"]:
             raise HTTPException(
                 status_code=503,
-                detail="Local YOLOv8n ONNX model is missing on the server. Place yolov8n.onnx in backend/models/ or select a configured Vision API.",
-            )
-        if perception_mode == "openai" and not (clean_key or status_info["openai"]["configured"]):
-            raise HTTPException(
-                status_code=400,
-                detail="OPENAI_API_KEY is not configured. Enter your OpenAI API key below or switch to YOLOv8n Local.",
-            )
-        if perception_mode == "gemini" and not (clean_key or status_info["gemini"]["configured"]):
-            raise HTTPException(
-                status_code=400,
-                detail="GEMINI_API_KEY is not configured. Enter your Gemini API key below or switch to YOLOv8n Local.",
+                detail="Local YOLOv8n ONNX model is missing on the server (backend/models/yolov8n.onnx).",
             )
 
         if restricted_region not in RESTRICTED_REGIONS:
@@ -190,8 +173,8 @@ def create_app(db_path: Optional[Path | str] = None) -> FastAPI:
                 "video_path": str(video_path),
                 "mime_type": mime,
                 "sample_interval_sec": max(0.5, min(30.0, sample_interval_sec)),
-                "confidence_threshold": max(0.1, min(0.95, confidence_threshold)),
-                "perception_mode": perception_mode,
+                "confidence_threshold": DEFAULT_CONFIDENCE_THRESHOLD,
+                "perception_mode": "yolov8n",
                 "restricted_region": restricted_region,
                 "has_telemetry": telemetry_samples is not None,
                 "telemetry_filename": telemetry_filename,
@@ -200,10 +183,10 @@ def create_app(db_path: Optional[Path | str] = None) -> FastAPI:
         )
 
         if sync:
-            process_video_session(db, sid, telemetry_samples, api_key_override=clean_key)
+            process_video_session(db, sid, telemetry_samples)
             return db.get_session(sid) or session
 
-        start_processing_thread(db, sid, telemetry_samples, api_key_override=clean_key)
+        start_processing_thread(db, sid, telemetry_samples)
         return session
 
     # ---------- Sessions ----------
@@ -345,7 +328,7 @@ def create_app(db_path: Optional[Path | str] = None) -> FastAPI:
     def post_chat(session_id: str, body: ChatBody) -> dict:
         require_session(session_id)
         db.add_chat_message(session_id, "user", body.question, mode="user")
-        res = answer_question(db, session_id, body.question, api_key_override=body.api_key)
+        res = answer_question(db, session_id, body.question)
         return db.add_chat_message(
             session_id,
             "assistant",

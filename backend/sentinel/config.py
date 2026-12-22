@@ -7,6 +7,15 @@ from pathlib import Path
 from typing import Any
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+# Automatically load backend/.env or root .env if present (never overrides existing env vars)
+try:
+    from dotenv import load_dotenv
+    load_dotenv(BASE_DIR / ".env", override=False)
+    load_dotenv(BASE_DIR.parent / ".env", override=False)
+except ImportError:
+    pass
+
 DATA_DIR = Path(os.environ.get("SENTINEL_DATA_DIR", str(BASE_DIR / "data")))
 MEDIA_DIR = DATA_DIR / "media"
 DB_PATH = Path(os.environ.get("SENTINEL_DB_PATH", str(DATA_DIR / "sentinel.db")))
@@ -19,6 +28,7 @@ MEDIA_DIR.mkdir(parents=True, exist_ok=True)
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi"}
 ALLOWED_TELEMETRY_EXTENSIONS = {".csv", ".json"}
 MAX_UPLOAD_MB = int(os.environ.get("SENTINEL_MAX_UPLOAD_MB", "250"))
+DEFAULT_CONFIDENCE_THRESHOLD = float(os.environ.get("SENTINEL_DEFAULT_CONFIDENCE", "0.40"))
 
 # Standard COCO-80 class names used by YOLOv8n
 COCO_CLASSES = [
@@ -140,22 +150,19 @@ RESTRICTED_REGIONS: dict[str, dict[str, Any]] = {
 
 
 def get_llm_status() -> dict[str, Any]:
-    """Return honest configuration status for local detector and optional Vision/LLM providers."""
-    openai_ok = bool(os.environ.get("OPENAI_API_KEY"))
+    """Return honest configuration status for YOLOv8n detector and Gemini AI Analyst chat."""
     gemini_ok = bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
     return {
         "local_yolov8": {
             "available": MODEL_PATH.exists(),
             "model_path": str(MODEL_PATH.name),
-            "description": "Local YOLOv8n ONNX object detector via OpenCV DNN (runs offline, no API key required).",
-        },
-        "openai": {
-            "configured": openai_ok,
-            "model": os.environ.get("OPENAI_MODEL", "gpt-4o-mini"),
+            "default_confidence": DEFAULT_CONFIDENCE_THRESHOLD,
+            "description": "Local YOLOv8n ONNX object detector via OpenCV DNN.",
         },
         "gemini": {
             "configured": gemini_ok,
             "model": os.environ.get("GEMINI_MODEL", "gemini-2.0-flash"),
+            "role": "Multimodal frame-grounded Ask Analyst chat",
         },
     }
 

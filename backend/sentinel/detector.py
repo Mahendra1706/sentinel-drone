@@ -1,19 +1,8 @@
-"""Real computer-vision perception pipeline:
-- Local YOLOv8n ONNX object detection via OpenCV DNN (offline, fast, zero PyTorch bloat)
-- Optional Vision LLM API (OpenAI gpt-4o-mini / Gemini 2.0 Flash) on real JPEG frames
-
-Never silently replaces failed AI processing with simulated outputs.
-"""
+"""Real computer-vision perception pipeline using YOLOv8n ONNX via OpenCV DNN."""
 
 from __future__ import annotations
 
-import base64
-import json
-import os
 import threading
-import urllib.error
-import urllib.request
-from pathlib import Path
 from typing import Any
 
 import cv2
@@ -198,122 +187,6 @@ def detect_objects_yolo(
 
     detections.sort(key=lambda d: d["confidence"], reverse=True)
     return detections
-
-
-def detect_objects_vlm(
-    frame_jpg_path: Path,
-    provider: str,
-    timestamp_label: str,
-    api_key_override: str | None = None,
-) -> dict[str, Any]:
-    """Call OpenAI or Gemini Vision API on a real JPEG frame. Fails loudly on missing key or error."""
-    if provider == "openai":
-        api_key = (api_key_override or "").strip() or os.environ.get("OPENAI_API_KEY")
-        if not api_key:
-            raise PerceptionError("OpenAI API key required. Enter your key in the Analyze tab or set OPENAI_API_KEY on the server.")
-        model = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
-    elif provider == "gemini":
-        api_key = (api_key_override or "").strip() or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-        if not api_key:
-            raise PerceptionError("Gemini API key required. Enter your key in the Analyze tab or set GEMINI_API_KEY on the server.")
-        model = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash")
-    else:
-        raise PerceptionError(f"Unsupported Vision LLM provider: {provider}")
-
-    img_b64 = base64.b64encode(frame_jpg_path.read_bytes()).decode("ascii")
-    prompt = (
-        f"Analyze this aerial/security video frame captured at {timestamp_label}. "
-        "Return strict JSON with keys: "
-        '{"scene_caption": "one concise sentence describing the visible scene", '
-        '"objects": [{"object_type": "person|vehicle|bag|animal|aircraft", "subtype": "e.g. truck, car, person", '
-        '"color": "visible color or empty", "activity": "e.g. walking, driving, parked, standing, loitering, entering", '
-        '"region": "left|center|right", "confidence": 0.0-1.0, "description": "short factual description"}]}. '
-        "Only report objects actually visible in the image. If none are visible, return an empty objects list."
-    )
-
-    try:
-        if provider == "openai":
-            body = json.dumps(
-                {
-                    "model": model,
-                    "temperature": 0,
-                    "response_format": {"type": "json_object"},
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": [
-                                {"type": "text", "text": prompt},
-                                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}},
-                            ],
-                        }
-                    ],
-                }
-            ).encode("utf-8")
-            req = urllib.request.Request(
-                "https://api.openai.com/v1/chat/completions",
-                data=body,
-                headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
-            )
-            with urllib.request.urlopen(req, timeout=25) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-                raw_text = payload["choices"][0]["message"]["content"]
-        else:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-            body = json.dumps(
-                {
-                    "contents": [
-                        {
-                            "parts": [
-                                {"text": prompt},
-                                {"inlineData": {"mimeType": "image/jpeg", "data": img_b64}},
-                            ]
-                        }
-                    ],
-                    "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
-                }
-            ).encode("utf-8")
-            req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=25) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-                raw_text = payload["candidates"][0]["content"]["parts"][0]["text"]
-
-        parsed = json.loads(raw_text)
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="ignore")[:240]
-        raise PerceptionError(f"{provider.title()} Vision API HTTP {exc.code}: {detail}") from exc
-    except (urllib.error.URLError, TimeoutError) as exc:
-        raise PerceptionError(f"Failed to reach {provider.title()} Vision API: {exc}") from exc
-    except (KeyError, IndexError, ValueError, json.JSONDecodeError) as exc:
-        raise PerceptionError(f"Invalid JSON returned by {provider.title()} Vision API: {exc}") from exc
-
-    objs = []
-    for item in parsed.get("objects", []) or []:
-        otype = str(item.get("object_type", "person")).lower()
-        subtype = str(item.get("subtype", otype)).lower()
-        color = str(item.get("color", "")).lower().strip()
-        activity = str(item.get("activity", "detected")).lower().strip()
-        region = str(item.get("region", "center")).lower().strip()
-        label = f"{color} {subtype}".strip() if color and color not in subtype else subtype
-        objs.append(
-            {
-                "object_type": otype,
-                "subtype": subtype,
-                "color": color,
-                "label": label,
-                "confidence": round(float(item.get("confidence", 0.8)), 3),
-                "bbox": None,
-                "bbox_norm": None,
-                "region": region if region in {"left", "center", "right"} else "center",
-                "activity": activity,
-                "description": str(item.get("description") or f"{label} ({activity}) in {region} area."),
-                "perception_model": f"{provider}:{model}",
-            }
-        )
-
-    return {
-        "scene_caption": str(parsed.get("scene_caption", "")).strip(),
-        "objects": objs,
-    }
 
 
 def render_annotated_frame(

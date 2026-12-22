@@ -15,7 +15,6 @@ from .config import MEDIA_DIR, RESTRICTED_REGIONS, format_timestamp
 from .database import SentinelDB
 from .detector import (
     PerceptionError,
-    detect_objects_vlm,
     detect_objects_yolo,
     render_annotated_frame,
 )
@@ -79,7 +78,6 @@ def process_video_session(
     db: SentinelDB,
     session_id: str,
     telemetry_samples: list[dict[str, Any]] | None = None,
-    api_key_override: str | None = None,
 ) -> None:
     """Extract frames with OpenCV, run chosen perception model, track objects, evaluate alerts."""
     session = db.get_session(session_id)
@@ -157,21 +155,9 @@ def process_video_session(
 
             ts_label = format_timestamp(t_sec)
 
-            # Run real perception — NO silent fallback on failure
+            # Run real YOLOv8n object detection via OpenCV DNN
+            raw_dets = detect_objects_yolo(bgr_frame, confidence_threshold=conf_thresh)
             scene_caption = ""
-            if mode == "yolov8n":
-                raw_dets = detect_objects_yolo(bgr_frame, confidence_threshold=conf_thresh)
-            elif mode in {"openai", "gemini"}:
-                vlm_res = detect_objects_vlm(
-                    orig_path,
-                    provider=mode,
-                    timestamp_label=ts_label,
-                    api_key_override=api_key_override,
-                )
-                raw_dets = vlm_res["objects"]
-                scene_caption = vlm_res["scene_caption"]
-            else:
-                raise PerceptionError(f"Unsupported perception mode: {mode}")
 
             # Optional telemetry correlation (strictly None if absent)
             telem = correlate_telemetry(telemetry_samples, t_sec) if telemetry_samples else None
@@ -313,11 +299,10 @@ def start_processing_thread(
     db: SentinelDB,
     session_id: str,
     telemetry_samples: list[dict[str, Any]] | None = None,
-    api_key_override: str | None = None,
 ) -> threading.Thread:
     thread = threading.Thread(
         target=process_video_session,
-        args=(db, session_id, telemetry_samples, api_key_override),
+        args=(db, session_id, telemetry_samples),
         daemon=True,
     )
     thread.start()

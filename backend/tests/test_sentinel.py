@@ -1,4 +1,4 @@
-"""Essential functional verification tests for Sentinel real-video pipeline."""
+"""Essential functional verification tests for Sentinel (YOLOv8n + Gemini Multimodal Chat)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
+from sentinel.analyst import _extract_target_seconds, _select_frames_for_gemini
 from sentinel.main import create_app
 from sentinel.pipeline import _summarize_detections_human
 from sentinel.telemetry import TelemetryParseError, correlate_telemetry, parse_telemetry_bytes
@@ -33,11 +34,14 @@ def client(tmp_path):
 
 
 def test_empty_boot_has_no_fake_sessions(client):
-    assert client.get("/api/health").status_code == 200
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert "local_yolov8" in health.json()["models"]
+    assert "gemini" in health.json()["models"]
     assert client.get("/api/sessions").json() == []
 
 
-def test_rejects_invalid_video_and_corrupt_mp4(client, tmp_path):
+def test_rejects_invalid_video_and_corrupt_mp4(client):
     r1 = client.post(
         "/api/videos/analyze",
         files={"video": ("notes.txt", b"not a video", "text/plain")},
@@ -52,23 +56,49 @@ def test_rejects_invalid_video_and_corrupt_mp4(client, tmp_path):
     assert r2.status_code == 400
 
 
-def test_missing_vision_key_fails_honestly(client, tmp_path, monkeypatch):
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+def test_chat_reports_honest_warning_when_gemini_key_missing(client, tmp_path, monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     vid = tmp_path / "ok.mp4"
-    _make_mp4(vid, seconds=2.0)
+    _make_mp4(vid, seconds=3.0)
 
-    r = client.post(
+    sess = client.post(
         "/api/videos/analyze",
         files={"video": ("ok.mp4", vid.read_bytes(), "video/mp4")},
-        data={"perception_mode": "openai"},
-    )
-    assert r.status_code == 400
-    assert "OPENAI_API_KEY" in r.json()["detail"]
+        data={"sample_interval_sec": "1.0", "sync": "true"},
+    ).json()
+    assert sess["status"] == "completed"
+    assert sess["perception_mode"] == "yolov8n"
+
+    chat = client.post(
+        f"/api/sessions/{sess['id']}/chat",
+        json={"question": "What happened at 00:02?"},
+    ).json()
+    assert chat["mode"] == "grounded_sqlite"
+    assert "GEMINI_API_KEY" in (chat["warning"] or "")
+    assert "F-003" in chat["content"] or "00:02" in chat["content"]
 
 
-def test_video_only_upload_never_invents_telemetry(client, tmp_path):
+def test_timestamp_extraction_and_frame_selection():
+    assert _extract_target_seconds("What happened at 00:14?") == 14
+    assert _extract_target_seconds("Tell me about 1:05 in the clip") == 65
+    assert _extract_target_seconds("Check 12 seconds mark") == 12.0
+    assert _extract_target_seconds("Any people?") is None
+
+    frames = [
+        {"frame_number": 1, "timestamp_sec": 0.0, "timestamp_label": "00:00", "observations": []},
+        {"frame_number": 2, "timestamp_sec": 5.0, "timestamp_label": "00:05", "observations": [{"object_type": "vehicle", "subtype": "car", "label": "blue car"}]},
+        {"frame_number": 3, "timestamp_sec": 10.0, "timestamp_label": "00:10", "observations": [{"object_type": "person", "subtype": "person", "label": "person"}]},
+    ]
+    picked_ts = _select_frames_for_gemini("What happened at 10s?", frames, [])
+    assert picked_ts[-1]["frame_number"] == 3
+    picked_f = _select_frames_for_gemini("Inspect frame 2", frames, [])
+    assert [f["frame_number"] for f in picked_f] == [2]
+
+
+def test_video_only_upload_never_invents_telemetry(client, tmp_path, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     vid = tmp_path / "empty_scene.mp4"
     _make_mp4(vid, seconds=3.0, brightness=30)
 
@@ -81,7 +111,6 @@ def test_video_only_upload_never_invents_telemetry(client, tmp_path):
     sess = r.json()
     assert sess["status"] == "completed"
     assert sess["has_telemetry"] is False
-    assert sess["processed_frames"] >= 3
 
     results = client.get(f"/api/sessions/{sess['id']}/results").json()
     assert len(results["frames"]) >= 3
@@ -90,11 +119,9 @@ def test_video_only_upload_never_invents_telemetry(client, tmp_path):
         assert f["lon"] is None
         assert f["altitude_m"] is None
 
-    # Original and annotated JPEG frames are served
     assert client.get(f"/api/sessions/{sess['id']}/media/frame/1?variant=original").status_code == 200
     assert client.get(f"/api/sessions/{sess['id']}/media/frame/1?variant=annotated").status_code == 200
 
-    # Analyst explicitly reports video-only when asked for GPS/altitude
     chat = client.post(f"/api/sessions/{sess['id']}/chat", json={"question": "What was the drone altitude?"}).json()
     assert "video-only" in chat["content"].lower()
 
@@ -139,8 +166,7 @@ def test_human_caption_groups_repeated_labels():
         {"label": "person"},
         {"label": "person"},
     ]
-    caption = _summarize_detections_human(dets)
-    assert caption == "3 blue cars, 2 people."
+    assert _summarize_detections_human(dets) == "3 blue cars, 2 people."
     assert _summarize_detections_human([]) == "No security-relevant objects detected."
 
 

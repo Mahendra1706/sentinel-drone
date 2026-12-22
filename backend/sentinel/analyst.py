@@ -1,16 +1,21 @@
-"""Grounded AI Analyst: concise video summary and evidence-backed Q&A over SQLite records.
-
-Accurately handles all key evaluator questions and never fabricates detections or telemetry.
+"""Grounded Multimodal AI Analyst:
+- Concise factual video summaries built strictly from SQLite records.
+- Gemini Vision Chat over BOTH structured SQLite evidence AND actual extracted JPEG frames
+  (e.g., asking "what happened at 00:14?" sends the real frame image at ~14s to Gemini).
+- Honest fallback to deterministic SQLite retrieval with an explicit warning if GEMINI_API_KEY
+  is missing or the API call fails. Never fabricates detections or telemetry.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
 import urllib.error
 import urllib.request
 from collections import Counter
+from pathlib import Path
 from typing import Any
 
 from .config import format_timestamp
@@ -51,92 +56,175 @@ def generate_video_summary(db: SentinelDB, session_id: str) -> str:
     )
     return (
         f"Processed {len(frames)} frames ({dur}) — tracked {len(tracks)} unique object(s) "
-        f"across observations ({top_types}). {alert_note} {telem_note}"
+        f"({top_types}). {alert_note} {telem_note}"
     )
 
 
-def _try_llm_synthesis(
+def _extract_target_seconds(q: str) -> float | None:
+    """Extract timestamp references like '00:14', '1:05', '14s', '14 seconds', or 'second 14'."""
+    m = re.search(r"\b(\d{1,2}):(\d{2})(?::(\d{2}))?\b", q)
+    if m:
+        if m.group(3):
+            return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+        return int(m.group(1)) * 60 + int(m.group(2))
+    m2 = re.search(r"\b(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds)\b", q)
+    if m2:
+        return float(m2.group(1))
+    m3 = re.search(r"\bsecond\s+(\d+(?:\.\d+)?)\b", q)
+    if m3:
+        return float(m3.group(1))
+    return None
+
+
+def _select_frames_for_gemini(
     question: str,
-    context: dict[str, Any],
-    provider: str,
-    api_key_override: str | None = None,
-) -> tuple[str | None, str | None]:
-    """Optional grounded LLM synthesis. Returns (answer, error_warning) — never silent."""
-    if provider == "openai":
-        api_key = (api_key_override or "").strip() or os.environ.get("OPENAI_API_KEY")
-        if not api_key:
-            return None, "No OpenAI API key provided; answered directly from SQLite records."
-        model = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
-    elif provider == "gemini":
-        api_key = (api_key_override or "").strip() or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-        if not api_key:
-            return None, "No Gemini API key provided; answered directly from SQLite records."
-        model = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash")
-    else:
-        return None, None
+    frames: list[dict[str, Any]],
+    alerts: list[dict[str, Any]],
+    max_frames: int = 3,
+) -> list[dict[str, Any]]:
+    """Select the most relevant real extracted JPEG frames to attach to Gemini."""
+    if not frames:
+        return []
+    q = question.lower()
 
-    system = (
-        "You are Sentinel, a concise drone security video analyst. "
-        "Answer ONLY from the provided SQLite evidence JSON. Cite frame numbers (e.g. F-003) and timestamps (MM:SS). "
-        "Distinguish confirmed detections from potential suspicious activities. "
-        "Never invent telemetry, identities, or objects not present in the JSON."
+    # 1. Explicit frame number (e.g., "frame 5", "F-005")
+    fm = re.search(r"\b(?:frame\s*|f-?)(\d{1,3})\b", q)
+    if fm:
+        fnum = int(fm.group(1))
+        exact = [f for f in frames if f["frame_number"] == fnum]
+        if exact:
+            return exact
+
+    # 2. Explicit timestamp ("00:14", "14s", "14 seconds")
+    t_sec = _extract_target_seconds(q)
+    if t_sec is not None:
+        ordered = sorted(frames, key=lambda f: abs(f["timestamp_sec"] - t_sec))
+        return sorted(ordered[:2], key=lambda f: f["frame_number"])
+
+    # 3. Alert / suspicious questions -> attach supporting alert frames
+    if alerts and any(w in q for w in ["suspicious", "alert", "threat", "unusual", "restricted", "loiter", "lingering", "bag"]):
+        alert_nums = []
+        for a in alerts:
+            if a["frame_number"] not in alert_nums:
+                alert_nums.append(a["frame_number"])
+        picked = [f for f in frames if f["frame_number"] in set(alert_nums[:max_frames])]
+        if picked:
+            return picked
+
+    # 4. Object keyword match -> pick highest-detection matching frames
+    keywords = [
+        "person", "people", "man", "woman", "pedestrian", "car", "truck",
+        "bus", "bicycle", "bike", "motorcycle", "bag", "backpack", "suitcase",
+        "handbag", "dog", "cat", "animal", "vehicle",
+    ]
+    matched_kw = [k for k in keywords if k in q]
+    if matched_kw:
+        candidates = []
+        for f in frames:
+            obs_text = " ".join(f"{o['object_type']} {o['subtype']} {o['label']}".lower() for o in f.get("observations", []))
+            if any(k in obs_text for k in matched_kw):
+                candidates.append(f)
+        if candidates:
+            if "first" in q:
+                return [candidates[0]]
+            if "last" in q:
+                return [candidates[-1]]
+            candidates_sorted = sorted(candidates, key=lambda f: len(f.get("observations", [])), reverse=True)
+            return sorted(candidates_sorted[:max_frames], key=lambda f: f["frame_number"])
+
+    # 5. General / scene questions -> spread across frames with detections (or evenly spaced)
+    det_frames = [f for f in frames if f.get("observations")]
+    pool = det_frames if det_frames else frames
+    if len(pool) <= max_frames:
+        return pool
+    idxs = [0, len(pool) // 2, len(pool) - 1]
+    return [pool[i] for i in dict.fromkeys(idxs)]
+
+
+def _call_gemini_multimodal(
+    question: str,
+    context_bundle: dict[str, Any],
+    selected_frames: list[dict[str, Any]],
+) -> tuple[str | None, str | None, str]:
+    """Call Gemini API with grounded SQLite JSON + base64 JPEG frames.
+
+    Returns (answer_text, warning_message, model_used).
+    """
+    api_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+    model = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash").strip()
+    if not api_key:
+        return None, "GEMINI_API_KEY is not configured on the server; showing direct SQLite analysis.", model
+
+    system_prompt = (
+        "You are Sentinel, a concise, accurate drone security video analyst.\n"
+        "You are given:\n"
+        "1. Structured SQLite evidence from YOLOv8n detection, spatial-temporal tracking, and deterministic alert rules.\n"
+        "2. One or more actual extracted JPEG frames from the uploaded video (labeled with frame number and timestamp).\n\n"
+        "Rules:\n"
+        "- Answer clearly, concisely, and factually.\n"
+        "- When describing what happens at a specific timestamp or frame, use BOTH the attached image(s) and the detection data so you can describe visual details accurately (scene layout, colors, lighting, motion cues, surroundings).\n"
+        "- Always cite frame numbers (e.g., F-004) and timestamps (MM:SS).\n"
+        "- Clearly distinguish confirmed visual observations from potential suspicious activities.\n"
+        "- If telemetry is absent (has_telemetry=false), state plainly that analysis is video-only — NEVER invent GPS coordinates or altitude.\n"
+        "- Never fabricate objects, identities, or license plates that are not clearly visible."
     )
-    user = f"Question: {question}\n\nStored Evidence:\n{json.dumps(context, default=str)[:9000]}"
+
+    parts: list[dict[str, Any]] = [
+        {"text": f"{system_prompt}\n\nUSER QUESTION:\n{question}\n\nSTORED SQLITE EVIDENCE:\n{json.dumps(context_bundle, default=str)[:10000]}"}
+    ]
+
+    for f in selected_frames:
+        img_path = Path(f["original_path"])
+        if not img_path.exists():
+            continue
+        try:
+            img_b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
+            parts.append({"text": f"Attached frame F-{f['frame_number']:03d} at timestamp {f['timestamp_label']} ({f['timestamp_sec']:.1f}s):"})
+            parts.append({"inlineData": {"mimeType": "image/jpeg", "data": img_b64}})
+        except OSError:
+            continue
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    body = json.dumps(
+        {
+            "contents": [{"parts": parts}],
+            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 700},
+        }
+    ).encode("utf-8")
+
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
+    )
 
     try:
-        if provider == "openai":
-            body = json.dumps({
-                "model": model,
-                "temperature": 0.1,
-                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            }).encode("utf-8")
-            req = urllib.request.Request(
-                "https://api.openai.com/v1/chat/completions",
-                data=body,
-                headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
-            )
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                return data["choices"][0]["message"]["content"].strip(), None
-        else:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-            body = json.dumps({
-                "contents": [{"parts": [{"text": f"{system}\n\n{user}"}]}],
-                "generationConfig": {"temperature": 0.1},
-            }).encode("utf-8")
-            req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                return data["candidates"][0]["content"]["parts"][0]["text"].strip(), None
-    except (urllib.error.URLError, TimeoutError, KeyError, IndexError, ValueError, json.JSONDecodeError) as exc:
-        return None, f"{provider.title()} API unavailable ({exc}); showing direct SQLite evidence instead."
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        return text, None, f"gemini:{model}"
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="ignore")[:220]
+        return None, f"Gemini API error (HTTP {exc.code}). Showing direct SQLite evidence instead. {detail}", model
+    except (urllib.error.URLError, TimeoutError) as exc:
+        return None, f"Could not reach Gemini API ({exc}). Showing direct SQLite evidence instead.", model
+    except (KeyError, IndexError, ValueError, json.JSONDecodeError) as exc:
+        return None, f"Unexpected Gemini response ({exc}). Showing direct SQLite evidence instead.", model
 
 
-def answer_question(
-    db: SentinelDB,
-    session_id: str,
+def _deterministic_sqlite_answer(
     question: str,
-    api_key_override: str | None = None,
-) -> dict[str, Any]:
-    """Answer natural-language questions strictly from the selected processed video session."""
-    session = db.get_session(session_id)
-    if not session:
-        return {"answer": "Video session not found.", "citations": [], "mode": "grounded_sqlite", "warning": None}
-
-    frames = db.get_frames(session_id)
-    observations = db.get_observations(session_id)
-    tracks = db.get_tracks(session_id)
-    events = db.get_events(session_id)
-    alerts = db.get_alerts(session_id)
-
-    if session["status"] != "completed" and not frames:
-        return {
-            "answer": f"This video session is currently '{session['status']}'. Wait until processing finishes before asking questions.",
-            "citations": [],
-            "mode": "grounded_sqlite",
-            "warning": session.get("error_message"),
-        }
-
+    session: dict[str, Any],
+    frames: list[dict[str, Any]],
+    observations: list[dict[str, Any]],
+    tracks: list[dict[str, Any]],
+    alerts: list[dict[str, Any]],
+    db: SentinelDB,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Fallback grounded answer strictly from SQLite records when Gemini is unavailable."""
     q = question.strip().lower()
     citations: list[dict[str, Any]] = []
 
@@ -168,223 +256,182 @@ def answer_question(
                 "evidence_kind": a["evidence_kind"],
             })
 
-    # Telemetry questions — strictly honest when video-only
-    if any(w in q for w in ["altitude", "gps", "coordinate", "latitude", "longitude", "location", "drone height", "telemetry"]):
+    if any(w in q for w in ["altitude", "gps", "coordinate", "latitude", "longitude", "telemetry"]):
         if not session["has_telemetry"]:
-            return {
-                "answer": "This analysis is **video-only** — no CSV/JSON telemetry file was uploaded, so GPS coordinates and drone altitude are not available.",
-                "citations": [],
-                "mode": "grounded_sqlite",
-                "warning": None,
-            }
-        telem_frames = [f for f in frames if f.get("lat") is not None or f.get("altitude_m") is not None]
-        if not telem_frames:
-            return {
-                "answer": "A telemetry file was attached, but no samples matched the extracted frame timestamps within the correlation window.",
-                "citations": [],
-                "mode": "grounded_sqlite",
-                "warning": None,
-            }
-        alts = [f["altitude_m"] for f in telem_frames if f.get("altitude_m") is not None]
-        lines = [f"Telemetry is available for **{len(telem_frames)} of {len(frames)}** processed frames."]
+            return (
+                "This analysis is **video-only** — no CSV/JSON telemetry file was uploaded, so GPS coordinates and drone altitude are not available.",
+                [],
+            )
+        tf = [f for f in frames if f.get("lat") is not None or f.get("altitude_m") is not None]
+        if not tf:
+            return ("Telemetry was uploaded, but no samples matched extracted frame timestamps.", [])
+        alts = [f["altitude_m"] for f in tf if f.get("altitude_m") is not None]
+        msg = f"Telemetry matched **{len(tf)}/{len(frames)}** frames."
         if alts:
-            lines.append(f"Altitude ranged from **{min(alts):.1f}m** to **{max(alts):.1f}m**.")
-        first = telem_frames[0]
-        lines.append(
-            f"Sample at **F-{first['frame_number']:03d}** ({first['timestamp_label']}): "
-            f"lat={first.get('lat')}, lon={first.get('lon')}, alt={first.get('altitude_m')}m."
-        )
-        answer_text = "\n".join(lines)
+            msg += f" Altitude ranged from **{min(alts):.1f}m** to **{max(alts):.1f}m**."
+        return msg, []
 
-    # Specific "when was <entity> first detected?"
-    elif "first" in q and any(w in q for w in ["detect", "appear", "seen", "person", "people", "vehicle", "car", "truck", "bag"]):
-        target_type = None
-        for kw, val in [("person", "person"), ("people", "person"), ("truck", "truck"), ("car", "car"), ("vehicle", "vehicle"), ("bag", "bag"), ("backpack", "bag")]:
-            if kw in q:
-                target_type = val
-                break
-        matches = [
-            o for o in observations
-            if target_type is None or o["object_type"] == target_type or o["subtype"] == target_type
-        ]
+    t_sec = _extract_target_seconds(q)
+    if t_sec is not None and frames:
+        nearest = min(frames, key=lambda f: abs(f["timestamp_sec"] - t_sec))
+        citations.append({
+            "frame_number": nearest["frame_number"],
+            "timestamp_label": nearest["timestamp_label"],
+            "timestamp_sec": nearest["timestamp_sec"],
+            "label": nearest["scene_caption"],
+        })
+        return f"Closest frame to **{format_timestamp(t_sec)}** is **F-{nearest['frame_number']:03d}** ({nearest['timestamp_label']}): {nearest['scene_caption']}", citations
+
+    if "first" in q and any(w in q for w in ["detect", "appear", "seen", "person", "people", "vehicle", "car", "truck", "bag"]):
+        target = next((v for k, v in [("person", "person"), ("people", "person"), ("truck", "truck"), ("car", "car"), ("vehicle", "vehicle"), ("bag", "bag")] if k in q), None)
+        matches = [o for o in observations if target is None or o["object_type"] == target or o["subtype"] == target]
         if matches:
-            first = matches[0]
-            answer_text = (
-                f"The first **{target_type or 'object'}** detection was **{first['label']}** "
-                f"at **{first['timestamp_label']}** (frame **F-{first['frame_number']:03d}**, "
-                f"region: {first['region']}, confidence: {int(first['confidence'] * 100)}%)."
-            )
-            cite_obs([first])
-        else:
-            answer_text = f"No **{target_type or 'object'}** was detected anywhere in this processed video ({len(frames)} frames analyzed)."
+            f = matches[0]
+            cite_obs([f])
+            return f"The first **{target or 'object'}** detection was **{f['label']}** at **{f['timestamp_label']}** (frame **F-{f['frame_number']:03d}**, {int(f['confidence'] * 100)}% conf).", citations
+        return f"No **{target or 'object'}** was detected in this video ({len(frames)} frames analyzed).", []
 
-    # "How many vehicles / people / trucks appeared?"
-    elif any(w in q for w in ["how many", "count", "number of"]):
-        target_kw = None
-        for kw in ["vehicle", "car", "truck", "bus", "motorcycle", "bicycle", "person", "people", "bag", "backpack", "animal", "dog"]:
-            if kw in q:
-                target_kw = "person" if kw == "people" else kw
-                break
-        if target_kw:
-            matched_tracks = [
-                t for t in tracks
-                if t["object_type"] == target_kw or t["subtype"] == target_kw
-            ]
-            matched_obs = [
-                o for o in observations
-                if o["object_type"] == target_kw or o["subtype"] == target_kw
-            ]
-            if matched_tracks:
-                sub_counts = Counter(t["subtype"] for t in matched_tracks)
-                breakdown = ", ".join(f"{c} {s}" for s, c in sub_counts.most_common())
-                answer_text = (
-                    f"**{len(matched_tracks)} unique {target_kw} track(s)** appeared across "
-                    f"**{len(matched_obs)} observation(s)** ({breakdown})."
-                )
-                cite_obs(matched_obs)
-            else:
-                answer_text = f"**0 {target_kw}s** were detected across the {len(frames)} processed frames."
-        else:
-            answer_text = f"Across {len(frames)} processed frames: **{len(tracks)} unique tracked object(s)**, **{len(observations)} observation(s)**, and **{len(alerts)} alert(s)**."
-            cite_alerts(alerts)
+    if any(w in q for w in ["how many", "count", "number of"]):
+        target = next((("person" if k == "people" else k) for k in ["vehicle", "car", "truck", "bus", "motorcycle", "bicycle", "person", "people", "bag", "dog"] if k in q), None)
+        if target:
+            mt = [t for t in tracks if t["object_type"] == target or t["subtype"] == target]
+            mo = [o for o in observations if o["object_type"] == target or o["subtype"] == target]
+            if mt:
+                cite_obs(mo)
+                return f"**{len(mt)} unique {target} track(s)** appeared across **{len(mo)} observation(s)**.", citations
+            return f"**0 {target}s** were detected across the {len(frames)} processed frames.", []
 
-    # "Show all observations involving trucks / cars / bags / etc."
-    elif any(w in q for w in ["truck", "trucks", "bus", "car", "cars", "motorcycle", "bicycle", "backpack", "suitcase", "handbag", "dog", "cat"]):
-        class_hits = [c for c in ["truck", "bus", "car", "motorcycle", "bicycle", "backpack", "suitcase", "handbag", "dog", "cat"] if c in q]
-        matched = [o for o in observations if o["subtype"] in class_hits or any(c in o["label"].lower() for c in class_hits)]
+    if any(w in q for w in ["truck", "trucks", "bus", "car", "cars", "motorcycle", "bicycle", "backpack", "suitcase", "handbag", "dog", "cat"]):
+        hits = [c for c in ["truck", "bus", "car", "motorcycle", "bicycle", "backpack", "suitcase", "handbag", "dog", "cat"] if c in q]
+        matched = [o for o in observations if o["subtype"] in hits or any(c in o["label"].lower() for c in hits)]
         if matched:
-            lines = [f"Found **{len(matched)} observation(s)** matching `{', '.join(class_hits)}`:"]
-            for o in matched[:12]:
-                lines.append(
-                    f"- **F-{o['frame_number']:03d}** ({o['timestamp_label']}): {o['label']} — {o['activity'].replace('_', ' ')} "
-                    f"({int(o['confidence'] * 100)}% conf, {o['region']} area)"
-                    + (f", track `{o['track_id']}`" if o.get("track_id") else "")
-                )
-            cite_obs(matched, cap=10)
-            answer_text = "\n".join(lines)
-        else:
-            answer_text = f"No observations involving `{', '.join(class_hits)}` were detected in this video."
+            lines = [f"Found **{len(matched)} observation(s)** matching `{', '.join(hits)}`:"]
+            for o in matched[:10]:
+                lines.append(f"- **F-{o['frame_number']:03d}** ({o['timestamp_label']}): {o['label']} ({int(o['confidence'] * 100)}% conf)")
+            cite_obs(matched)
+            return "\n".join(lines), citations
+        return f"No observations involving `{', '.join(hits)}` were detected in this video.", []
 
-    # Suspicious activities / alerts
-    elif any(w in q for w in ["suspicious", "alert", "unusual", "threat", "restricted", "loiter", "prolonged", "unattended", "warning"]):
+    if any(w in q for w in ["suspicious", "alert", "unusual", "threat", "restricted", "loiter", "lingering"]):
         if alerts:
-            susp = [a for a in alerts if a["evidence_kind"] == "potential_suspicion"]
-            conf = [a for a in alerts if a["evidence_kind"] == "confirmed_observation"]
-            lines = [
-                f"Found **{len(alerts)} triggered rule(s)**: **{len(susp)} potential suspicion(s)** and **{len(conf)} notable confirmed observation(s)**."
-            ]
-            for a in alerts[:8]:
-                tag = "SUSPICION" if a["evidence_kind"] == "potential_suspicion" else "OBSERVATION"
-                merged = f" (×{a['occurrence_count']})" if a["occurrence_count"] > 1 else ""
-                lines.append(
-                    f"- **[{tag} · {a['severity'].upper()}] {a['title']}** at **{a['timestamp_label']}**{merged} — {a['reason']}"
-                )
             cite_alerts(alerts)
-            answer_text = "\n".join(lines)
-        else:
-            answer_text = "No suspicious activities or security alert rules were triggered in this processed video."
+            lines = [f"Flagged **{len(alerts)} alert(s)**:"]
+            for a in alerts[:6]:
+                lines.append(f"- **[{a['severity'].upper()}] {a['title']}** at **{a['timestamp_label']}** — {a['reason']}")
+            return "\n".join(lines), citations
+        return "No suspicious activity or security alert rules were triggered in this video.", []
 
-    # Timestamp lookup (e.g. "00:04" or "at 4s")
-    elif re.search(r"\b(\d{1,2}:\d{2})\b", q):
-        tod = re.search(r"\b(\d{1,2}:\d{2})\b", q).group(1)  # type: ignore[union-attr]
-        parts = tod.split(":")
-        target_sec = int(parts[0]) * 60 + int(parts[1])
-        nearest = min(frames, key=lambda f: abs(f["timestamp_sec"] - target_sec)) if frames else None
-        if nearest and abs(nearest["timestamp_sec"] - target_sec) <= max(3.0, session["sample_interval_sec"] * 1.5):
-            obs_here = nearest["observations"]
-            if obs_here:
-                lines = [f"Closest frame to **{tod}** is **F-{nearest['frame_number']:03d}** ({nearest['timestamp_label']}):"]
-                for o in obs_here:
-                    lines.append(f"- {o['label']} ({o['activity'].replace('_', ' ')}, {int(o['confidence'] * 100)}% conf)")
-                cite_obs(obs_here)
-            else:
-                lines = [f"Frame **F-{nearest['frame_number']:03d}** ({nearest['timestamp_label']}) showed no detected objects."]
-            answer_text = "\n".join(lines)
-        else:
-            answer_text = f"No extracted frame was found near **{tod}**. Video duration is {format_timestamp(session['duration_sec'])}."
-
-    # "What objects were detected?" / general inventory
-    elif any(w in q for w in ["what objects", "objects", "detected", "list", "inventory", "vehicles", "people", "tracks", "seen"]):
+    if any(w in q for w in ["what objects", "objects", "detected", "list", "inventory", "tracks", "seen"]):
         if not tracks:
-            answer_text = f"No security-relevant objects were detected across {len(frames)} extracted frames."
-        else:
-            by_sub = Counter(t["subtype"] for t in tracks)
-            lines = [f"Detected **{len(tracks)} unique tracked object(s)** across {len(frames)} frames ({', '.join(f'{c}× {s}' for s, c in by_sub.most_common())}):"]
-            for t in tracks[:12]:
-                lines.append(
-                    f"- **{t['display_name']}** (`{t['track_code']}`): {t['first_timestamp']}–{t['last_timestamp']}, "
-                    f"{t['observation_count']} frame(s), dwell ~{t['dwell_seconds']:.0f}s"
-                    + (f", {t['entry_count']} entries" if t["entry_count"] >= 2 else "")
-                )
-            cite_obs(observations, cap=8)
-            answer_text = "\n".join(lines)
+            return f"No security-relevant objects were detected across {len(frames)} frames.", []
+        by_sub = Counter(t["subtype"] for t in tracks)
+        lines = [f"Tracked **{len(tracks)} unique object(s)** ({', '.join(f'{c}× {s}' for s, c in by_sub.most_common())}):"]
+        for t in tracks[:10]:
+            lines.append(f"- **{t['display_name']}** (`{t['track_code']}`): {t['first_timestamp']}–{t['last_timestamp']}, {t['observation_count']} frame(s)")
+        cite_obs(observations)
+        return "\n".join(lines), citations
 
-    # Summary / default fallback
-    elif any(w in q for w in ["summary", "summarize", "overview", "happened", "report"]):
-        answer_text = generate_video_summary(db, session_id)
-        cite_alerts(alerts, cap=5)
-        if not citations:
-            cite_obs(observations, cap=5)
-    else:
-        tokens = [t for t in re.findall(r"[a-z0-9]+", q) if len(t) > 2 and t not in {"the", "was", "were", "what", "when", "where", "show", "about", "there", "video", "from", "with", "any", "did", "this"}]
-        hits = [
-            o for o in observations
-            if any(tok in f"{o['label']} {o['object_type']} {o['subtype']} {o['activity']} {o['description']}".lower() for tok in tokens)
-        ]
-        if hits:
-            lines = [f"Matched **{len(hits)} stored observation(s)**:"]
-            for o in hits[:8]:
-                lines.append(f"- **F-{o['frame_number']:03d}** ({o['timestamp_label']}): {o['description']}")
-            cite_obs(hits)
-            answer_text = "\n".join(lines)
-        else:
-            answer_text = (
-                f"No stored observations matched your question in this video ({len(frames)} frames, "
-                f"{len(observations)} observations). Try asking what objects were detected, how many vehicles appeared, "
-                "or whether any suspicious activities were flagged."
-            )
+    cite_alerts(alerts, cap=3)
+    if not citations:
+        cite_obs(observations, cap=4)
+    return generate_video_summary(db, session["id"]), citations
 
-    # Optional grounded LLM synthesis if session used OpenAI/Gemini or explicitly requested
-    warning = None
-    mode = "grounded_sqlite"
-    provider = None
-    if session["perception_mode"] in {"openai", "gemini"}:
-        provider = session["perception_mode"]
-    elif os.environ.get("OPENAI_API_KEY"):
-        provider = "openai"
-    elif os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
-        provider = "gemini"
 
-    if provider:
-        context_bundle = {
-            "summary": generate_video_summary(db, session_id),
-            "has_telemetry": session["has_telemetry"],
-            "tracks": tracks[:25],
-            "alerts": alerts[:20],
-            "observations": [
-                {
-                    "frame": o["frame_number"],
-                    "time": o["timestamp_label"],
-                    "label": o["label"],
-                    "type": o["object_type"],
-                    "subtype": o["subtype"],
-                    "activity": o["activity"],
-                    "region": o["region"],
-                    "confidence": o["confidence"],
-                }
-                for o in observations[:80]
-            ],
-            "events": events[:40],
+def answer_question(db: SentinelDB, session_id: str, question: str) -> dict[str, Any]:
+    """Answer natural-language questions using Gemini multimodal vision over real stored frames."""
+    session = db.get_session(session_id)
+    if not session:
+        return {"answer": "Video session not found.", "citations": [], "mode": "grounded_sqlite", "warning": None}
+
+    frames = db.get_frames(session_id)
+    observations = db.get_observations(session_id)
+    tracks = db.get_tracks(session_id)
+    events = db.get_events(session_id)
+    alerts = db.get_alerts(session_id)
+
+    if session["status"] != "completed" and not frames:
+        return {
+            "answer": f"This video session is currently '{session['status']}'. Wait until processing completes before asking questions.",
+            "citations": [],
+            "mode": "grounded_sqlite",
+            "warning": session.get("error_message"),
         }
-        llm_answer, warn = _try_llm_synthesis(
-            question,
-            context_bundle,
-            provider,
-            api_key_override=api_key_override,
-        )
-        if llm_answer:
-            answer_text = llm_answer
-            mode = provider
-        warning = warn
 
-    return {"answer": answer_text, "citations": citations, "mode": mode, "warning": warning}
+    # Pick relevant real frames to attach visually for Gemini
+    selected_frames = _select_frames_for_gemini(question, frames, alerts, max_frames=3)
+
+    context_bundle = {
+        "video_name": session["name"],
+        "duration_sec": session["duration_sec"],
+        "duration_label": format_timestamp(session["duration_sec"]),
+        "processed_frames": len(frames),
+        "has_telemetry": session["has_telemetry"],
+        "summary": generate_video_summary(db, session_id),
+        "tracks": [
+            {
+                "id": t["track_code"],
+                "label": t["display_name"],
+                "type": t["object_type"],
+                "subtype": t["subtype"],
+                "first": t["first_timestamp"],
+                "last": t["last_timestamp"],
+                "frames_seen": t["observation_count"],
+                "entries": t["entry_count"],
+                "dwell_sec": t["dwell_seconds"],
+                "stationary": t["is_stationary"],
+            }
+            for t in tracks[:30]
+        ],
+        "alerts": [
+            {
+                "severity": a["severity"],
+                "kind": a["evidence_kind"],
+                "title": a["title"],
+                "timestamp": a["timestamp_label"],
+                "frame": a["frame_number"],
+                "reason": a["reason"],
+            }
+            for a in alerts[:20]
+        ],
+        "timeline": [
+            {
+                "frame": f["frame_number"],
+                "time": f["timestamp_label"],
+                "sec": f["timestamp_sec"],
+                "caption": f["scene_caption"],
+                "detections": len(f.get("observations", [])),
+                "lat": f.get("lat"),
+                "lon": f.get("lon"),
+                "alt_m": f.get("altitude_m"),
+            }
+            for f in frames[:120]
+        ],
+        "key_events": [
+            {"frame": e["frame_number"], "time": e["timestamp_label"], "type": e["event_type"], "title": e["title"]}
+            for e in events[:40]
+        ],
+    }
+
+    gemini_text, warning, model_tag = _call_gemini_multimodal(question, context_bundle, selected_frames)
+    if gemini_text:
+        citations = [
+            {
+                "frame_number": f["frame_number"],
+                "timestamp_label": f["timestamp_label"],
+                "timestamp_sec": f["timestamp_sec"],
+                "label": f["scene_caption"],
+            }
+            for f in selected_frames
+        ]
+        return {"answer": gemini_text, "citations": citations, "mode": model_tag, "warning": None}
+
+    # Honest fallback to SQLite direct retrieval with explicit warning
+    fallback_text, fallback_citations = _deterministic_sqlite_answer(
+        question, session, frames, observations, tracks, alerts, db
+    )
+    return {
+        "answer": fallback_text,
+        "citations": fallback_citations,
+        "mode": "grounded_sqlite",
+        "warning": warning,
+    }
